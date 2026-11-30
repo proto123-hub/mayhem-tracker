@@ -128,9 +128,19 @@ summary { cursor: pointer; font-size: 17px; font-weight: 700; }
 .ghead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .ghead button { background: var(--chip); color: var(--text); border: 0; border-radius: 999px; padding: 6px 14px; font: inherit; cursor: pointer; }
 .gsides { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 14px; }
-.side h3 { margin: 0 0 8px; }
-.pcard { background: var(--chip); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; font-size: 14px;
+/* 상자 크기 맞추기: 한쪽 5명은 가장 큰 상자에 맞추고, 두 줄로 놓일 때는 양쪽 10명을 모두 같은 크기로 (수치 줄은 아래에 붙인다) */
+.side { display: grid; grid-template-rows: auto repeat(5, 1fr); gap: 8px; align-content: start; }
+.side h3 { margin: 0; }
+.pcard { display: flex; flex-direction: column; background: var(--chip); border-radius: 12px; padding: 10px 12px; font-size: 14px;
   border-left: 3px solid transparent; }
+.pcard .pstats { margin-top: auto; }
+@media (min-width: 680px) {
+  .gsides { grid-template-columns: 1fr 1fr; grid-template-rows: auto repeat(5, 1fr); row-gap: 8px; }
+  .side { grid-row: span 6; grid-template-rows: subgrid; }
+}
+#gcharts { margin-top: 14px; border-top: 1px solid var(--line); }
+#game:has(#gcharts:not([hidden])) .pcard { cursor: pointer; }
+.pcard.picked { outline: 2px solid var(--text); outline-offset: -2px; }
 .pcard.friend { border-left-color: var(--gold); }
 .pcard.black { border-left-color: var(--red); }
 .pline { display: flex; align-items: center; gap: 8px; }
@@ -731,11 +741,18 @@ footer { margin-top: 14px; font-size: 12px; color: var(--dim); text-align: right
     판을 누르면 10명 상세를 볼 수 있어요.</p>
 </div>
 </section>
-<footer>마지막 갱신 2026.11.30 21:43 · 열어 두면 새 기록이 올라올 때 자동으로 새로고침돼요</footer>
+<footer>마지막 갱신 2026.11.30 21:54 · 열어 두면 새 기록이 올라올 때 자동으로 새로고침돼요</footer>
 </main>
 <div id="game" hidden><div class="gbox">
   <div class="ghead"><b id="gtitle"></b><button id="gclose">닫기</button></div>
   <div id="gbody" class="gsides"></div>
+  <div id="gcharts" hidden>
+    <h3>골드 차 <span class="dim">· 아군 − 적군 · 점은 우리 팀 킬(위)·데스(아래)</span></h3>
+    <figure class="chart" id="gc-diff"></figure>
+    <h3>시간별 <span class="dim">· 위 상자를 누르면 그 사람 선이 굵어져요</span></h3>
+    <div class="metrics gmetric"><button data-tm="g" class="on">골드</button><button data-tm="l">레벨</button><button data-tm="c">CS</button></div>
+    <figure class="chart" id="gc-lines"></figure>
+  </div>
   <p class="hint">아이템 테두리: 파랑 = 그 챔피언에게 잘 맞는 템, 빨강 = 안 맞는 템 (통계 탭에서 우연이 아닌 차이로 확인된 것만)</p>
 </div></div>
 <div id="tip" hidden></div>
@@ -1041,7 +1058,7 @@ function openGame(id, team) {
     const ps = g.p.filter(p => (p.tm === team) === mine);
     const win = ps.length && ps[0].w;
     return `<div class="side"><h3 class="${win ? "blue" : "red"}">${name} · ${win ? "승리" : "패배"}</h3>` + ps.map(p => `
-      <div class="pcard ${p.f}" data-champ="${p.c}">
+      <div class="pcard ${p.f}" data-champ="${p.c}" data-k="${g.p.indexOf(p)}">
         <div class="pline">${iconHtml(CHAMPS, p.c, "cimg sm")}<b>${esc(p.n)}</b>${p.f === "black" ? '<span class="tag down">블랙</span>' : ""}
           <span class="kda">${p.k} / ${p.d} / ${p.a}</span></div>
         <div class="build">${p.it.map(i => iconHtml(ITEMS, i, "item " + fitClass(p.c, i))).join("")}<span class="auglist">${p.au.map(augHtml).join("")}</span></div>
@@ -1054,10 +1071,13 @@ function openGame(id, team) {
   gameBox.hidden = false;
   gameBox.scrollTop = 0;
   document.body.style.overflow = "hidden";
+  loadTimeline(id, g, team);
 }
 function closeGame() {
   gameBox.hidden = true;
   document.body.style.overflow = "";
+  tlState = null;
+  gcharts.hidden = true;
   hideAug();
 }
 document.addEventListener("click", e => {
@@ -1069,6 +1089,141 @@ document.getElementById("gclose").addEventListener("click", closeGame);
 gameBox.addEventListener("click", e => { if (e.target === gameBox) closeGame(); });  // 바깥 어두운 곳을 누르면 닫기
 addEventListener("keydown", e => { if (e.key === "Escape" && !gameBox.hidden) closeGame(); });
 gameBox.addEventListener("scroll", hideAug, { passive: true });
+
+// 상세 창 아래 시간별 차트. t/<게임 id>.json = s: 프레임 시각(초), g·l·c: 참가자별 누적 골드·레벨·CS(분마다),
+// k: 킬 [초, 킬러, 죽은 사람, [도운 사람]] (참가자 번호 1~10 = GAMES[id].p 순서, 킬러 0은 포탑·미니언).
+// 공유 페이지에서만 받아 오고(로컬 report.html은 fetch가 막혀 차트 없이 보인다), 없으면 차트 칸을 숨긴다.
+const gcharts = document.getElementById("gcharts");
+const TL_NAMES = { g: "골드", l: "레벨", c: "CS" };
+let tlState = null;
+const mmss = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+const signed = v => (v > 0 ? "+" : v < 0 ? "−" : "") + compact(Math.abs(v));
+function loadTimeline(id, g, team) {
+  gcharts.hidden = true;
+  tlState = null;
+  gameBox.dataset.game = id;
+  fetch(`t/${id}.json`).then(r => r.ok ? r.json() : null).then(tl => {
+    if (!tl || gameBox.hidden || +gameBox.dataset.game !== id) return;
+    tlState = { g, team, tl, metric: "g", pick: null };
+    document.querySelectorAll(".gmetric button").forEach(b => b.classList.toggle("on", b.dataset.tm === "g"));
+    gcharts.hidden = false;
+    drawGameCharts();
+  }).catch(() => {});
+}
+function drawGameCharts() {
+  if (!tlState) return;
+  const { g, team, tl, metric, pick } = tlState;
+  const mine = g.p.map(p => p.tm === team);
+  const diff = tl.s.map((_, f) => tl.g.reduce((a, row, k) => a + (mine[k] ? row[f] : -row[f]), 0));
+  drawGoldDiff(document.getElementById("gc-diff"), tl.s, diff, tl.k, g, mine);
+  drawLines(document.getElementById("gc-lines"), tl.s, tl[metric], g, mine, metric, pick);
+}
+// 십자선: 마우스·키보드로 가장 가까운 분을 고른다
+function crosshair(svg, box, mins, x, at, off) {
+  const hit = el("rect", { ...box, fill: "transparent", tabindex: 0 }, svg);
+  hit.addEventListener("pointermove", e => {
+    const px = e.clientX - svg.getBoundingClientRect().left;
+    let i = 0;
+    mins.forEach((m, j) => { if (Math.abs(x(m) - px) < Math.abs(x(mins[i]) - px)) i = j; });
+    at(i);
+  });
+  hit.addEventListener("focus", () => at(mins.length - 1));
+  hit.addEventListener("pointerleave", off);
+  hit.addEventListener("blur", off);
+}
+// 아군 − 적군 골드 차: 0 위는 파랑, 아래는 빨강. 위 줄 점 = 우리 팀이 잡은 킬, 아래 줄 점 = 우리 팀 데스
+function drawGoldDiff(fig, secs, diff, kills, g, mine) {
+  const H = 210, top = 28, bottom = 46, left = 48, right = 14;
+  const [svg, W] = svgFor(fig, H, "골드 차");
+  const mins = secs.map(s => s / 60), end = mins[mins.length - 1] || 1, pw = W - left - right, ph = H - top - bottom;
+  const step = niceStep(Math.max(...diff.map(Math.abs), 1000) / 2), lim = step * 2;
+  const x = m => left + pw * m / end, y = v => top + ph * (lim - v) / (2 * lim);
+  for (const v of [-lim, -step, 0, step, lim]) {
+    el("line", { x1: left, x2: W - right, y1: y(v), y2: y(v), stroke: v ? C.grid : C.base, "stroke-width": 1 }, svg);
+    label(svg, left - 8, y(v) + 4, signed(v), { "text-anchor": "end" });
+  }
+  const line = mins.map((m, i) => `${i ? "L" : "M"}${x(m)},${y(diff[i])}`).join("");
+  const area = `${line}L${x(end)},${y(0)}L${x(mins[0])},${y(0)}Z`;
+  const defs = el("defs", {}, svg);
+  el("rect", { x: 0, y: 0, width: W, height: y(0) }, el("clipPath", { id: "gc-up" }, defs));
+  el("rect", { x: 0, y: y(0), width: W, height: H }, el("clipPath", { id: "gc-dn" }, defs));
+  el("path", { d: area, fill: C.blue, "fill-opacity": 0.3, "clip-path": "url(#gc-up)" }, svg);
+  el("path", { d: area, fill: C.red, "fill-opacity": 0.3, "clip-path": "url(#gc-dn)" }, svg);
+  el("path", { d: line, fill: "none", stroke: C.text, "stroke-width": 1.6, "stroke-linejoin": "round" }, svg);
+  label(svg, left - 8, top - 8, "킬", { "text-anchor": "end", fill: C.blue });
+  label(svg, left - 8, top + ph + 16, "데스", { "text-anchor": "end", fill: C.red });
+  for (const [t, , victim] of kills) {
+    const ours = mine[victim - 1];  // 죽은 사람이 우리 팀이면 데스
+    el("circle", { cx: x(t / 60), cy: ours ? top + ph + 12 : top - 12, r: 3.5, fill: ours ? C.red : C.blue, "fill-opacity": 0.85 }, svg);
+  }
+  for (let m = 5; m < end - 1; m += 5) label(svg, x(m), H - 6, m + "분", { "text-anchor": "middle" });
+  label(svg, x(end), H - 6, mmss(secs[secs.length - 1]), { "text-anchor": "end" });
+  const cross = el("line", { y1: top - 18, y2: top + ph + 18, stroke: C.muted, "stroke-width": 1, visibility: "hidden" }, svg);
+  const dot = el("circle", { r: 4, fill: C.text, stroke: C.surface, "stroke-width": 2, visibility: "hidden" }, svg);
+  const who = k => k ? g.p[k - 1].n : "포탑·미니언";
+  crosshair(svg, { x: left, y: top - 20, width: pw, height: ph + 40 }, mins, x, i => {
+    const b = svg.getBoundingClientRect(), from = i ? secs[i - 1] : -1;
+    for (const [k, v] of [["x1", x(mins[i])], ["x2", x(mins[i])], ["visibility", "visible"]]) cross.setAttribute(k, v);
+    for (const [k, v] of [["cx", x(mins[i])], ["cy", y(diff[i])], ["visibility", "visible"]]) dot.setAttribute(k, v);
+    const ks = kills.filter(([t]) => t > from && t <= secs[i]);
+    const rows = [[signed(diff[i]), `${mmss(secs[i])} 골드 차`, diff[i] >= 0 ? C.blue : C.red]];
+    ks.slice(0, 6).forEach(([t, killer, victim]) => rows.push([mmss(t), `${who(killer)} → ${who(victim)}`, mine[victim - 1] ? C.red : C.blue]));
+    if (ks.length > 6) rows.push(["", `외 ${ks.length - 6}번`]);
+    setTip(rows);
+    placeTip(b.left + x(mins[i]), b.top + y(diff[i]));
+  }, () => { hideTip(); cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); });
+}
+// 10명 선(골드·레벨·CS): 아군 파랑·적군 빨강, 친구는 진하게, 위 상자를 눌러 고른 사람은 굵게
+function drawLines(fig, secs, series, g, mine, metric, pick) {
+  const H = 220, top = 12, bottom = 26, left = 44, right = 14;
+  const [svg, W] = svgFor(fig, H, "시간별 " + TL_NAMES[metric]);
+  const mins = secs.map(s => s / 60), end = mins[mins.length - 1] || 1, pw = W - left - right, ph = H - top - bottom;
+  const max = Math.max(...series.flat(), 1), step = niceStep(max / 4), ymax = Math.ceil(max / step) * step;
+  const x = m => left + pw * m / end, y = v => top + ph * (1 - v / ymax);
+  for (let v = 0; v <= ymax + 1e-9; v += step) {
+    el("line", { x1: left, x2: W - right, y1: y(v), y2: y(v), stroke: v ? C.grid : C.base, "stroke-width": 1 }, svg);
+    label(svg, left - 8, y(v) + 4, compact(v), { "text-anchor": "end" });
+  }
+  for (let m = 5; m < end - 1; m += 5) label(svg, x(m), H - 6, m + "분", { "text-anchor": "middle" });
+  label(svg, x(end), H - 6, mmss(secs[secs.length - 1]), { "text-anchor": "end" });
+  const weight = k => k === pick ? 2 : g.p[k].f === "friend" ? 1 : 0;
+  for (const k of g.p.map((_, k) => k).sort((a, b) => weight(a) - weight(b))) {
+    const w = weight(k);
+    el("path", { d: series[k].map((v, i) => `${i ? "L" : "M"}${x(mins[i])},${y(v)}`).join(""), fill: "none",
+                 stroke: mine[k] ? C.blue : C.red, "stroke-width": w === 2 ? 3.5 : w ? 2.2 : 1.4,
+                 "stroke-opacity": pick === null ? (w ? 1 : 0.55) : (w === 2 ? 1 : 0.3), "stroke-linejoin": "round" }, svg);
+  }
+  if (pick !== null) {
+    const last = series[pick].length - 1;
+    label(svg, x(mins[last]) - 4, y(series[pick][last]) - 8, g.p[pick].n,
+          { "text-anchor": "end", fill: C.text, stroke: C.surface, "stroke-width": 4, "paint-order": "stroke" });
+  }
+  const cross = el("line", { y1: top, y2: top + ph, stroke: C.muted, "stroke-width": 1, visibility: "hidden" }, svg);
+  crosshair(svg, { x: left, y: top, width: pw, height: ph }, mins, x, i => {
+    const b = svg.getBoundingClientRect();
+    for (const [k, v] of [["x1", x(mins[i])], ["x2", x(mins[i])], ["visibility", "visible"]]) cross.setAttribute(k, v);
+    const rows = g.p.map((p, k) => [num(series[k][i]), p.n + (k === pick ? " ◀" : ""), mine[k] ? C.blue : C.red, series[k][i]])
+      .sort((a, b) => b[3] - a[3]).map(r => r.slice(0, 3));
+    setTip([[mmss(secs[i]), TL_NAMES[metric]], ...rows]);
+    placeTip(b.left + x(mins[i]), b.top + top);
+  }, () => { hideTip(); cross.setAttribute("visibility", "hidden"); });
+}
+document.querySelectorAll(".gmetric button").forEach(b => b.addEventListener("click", () => {
+  if (!tlState) return;
+  tlState.metric = b.dataset.tm;
+  document.querySelectorAll(".gmetric button").forEach(x => x.classList.toggle("on", x === b));
+  drawGameCharts();
+}));
+// 위 상자를 누르면 그 사람 선을 굵게 (다시 누르면 해제). 아이콘은 설명 툴팁만
+document.getElementById("gbody").addEventListener("click", e => {
+  const card = e.target.closest(".pcard");
+  if (!tlState || !card || e.target.closest(TIP_ICONS)) return;
+  const k = +card.dataset.k;
+  tlState.pick = tlState.pick === k ? null : k;
+  document.querySelectorAll("#gbody .pcard").forEach(c => c.classList.toggle("picked", +c.dataset.k === tlState.pick));
+  drawGameCharts();
+});
+addEventListener("resize", () => { if (!gameBox.hidden) drawGameCharts(); });
 
 
 const ST = LOOKUP.stats;
@@ -1225,7 +1380,7 @@ document.getElementById("slist").addEventListener("keydown", e => {
 });
 setType("c");
 
-const BUILD = "20261130214324";
+const BUILD = "20261130215411";
 let currentTab = "all";
 function show(id) {
   currentTab = id;
